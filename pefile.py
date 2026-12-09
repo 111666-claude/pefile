@@ -31,7 +31,9 @@ import struct
 import sys
 import time
 import uuid
+from array import array
 from collections import Counter, defaultdict
+from collections.abc import Sequence
 from functools import lru_cache, wraps
 from hashlib import md5, sha1, sha256, sha512
 from pathlib import Path
@@ -150,6 +152,32 @@ DIRECTORY_ENTRY = two_way_dict(directory_entry_types)
 DIRECTORY_ENTRY["IMAGE_DIRECTORY_ENTRY_ARCHITECTURE"] = DIRECTORY_ENTRY[
     "IMAGE_DIRECTORY_ENTRY_COPYRIGHT"
 ]
+
+# WIN_CERTIFICATE revision values, as defined in
+# https://learn.microsoft.com/en-us/windows/win32/api/wintrust/ns-wintrust-win_certificate
+win_cert_revision_types = [
+    ("WIN_CERT_REVISION_1_0", 0x0100),
+    ("WIN_CERT_REVISION_2_0", 0x0200),
+]
+
+WIN_CERT_REVISION = two_way_dict(win_cert_revision_types)
+
+# WIN_CERTIFICATE certificate types (wCertificateType)
+win_cert_certificate_types = [
+    ("WIN_CERT_TYPE_X509", 0x0001),
+    ("WIN_CERT_TYPE_PKCS_SIGNED_DATA", 0x0002),
+    ("WIN_CERT_TYPE_RESERVED_1", 0x0003),
+    ("WIN_CERT_TYPE_TS_STACK_SIGNED", 0x0004),
+    ("WIN_CERT_TYPE_EFI_PKCS115", 0x0EF0),
+    ("WIN_CERT_TYPE_EFI_GUID", 0x0EF1),
+]
+
+WIN_CERT_TYPE = two_way_dict(win_cert_certificate_types)
+
+# Size of the WIN_CERTIFICATE header (dwLength, wRevision, wCertificateType);
+# the bCertificate payload follows it. Entries are 8-byte aligned.
+WIN_CERTIFICATE_HEADER_SIZE = 8
+WIN_CERTIFICATE_ALIGNMENT = 8
 
 image_characteristics = [
     ("IMAGE_FILE_RELOCS_STRIPPED", 0x0001),
@@ -2356,6 +2384,92 @@ def is_valid_function_name(
     )
 
 
+class CertificateEntry:
+    """A single WIN_CERTIFICATE entry from the Security (certificate table)
+    data directory.
+
+    offset:   file offset at which the WIN_CERTIFICATE entry starts
+    length:   value of the entry's dwLength field; it covers the 8-byte
+              header and the certificate payload, but not the padding that
+              aligns the following entry to an 8-byte boundary
+    revision: value of the entry's wRevision field (see WIN_CERT_REVISION)
+    type:     value of the entry's wCertificateType field (see WIN_CERT_TYPE);
+              values not known to pefile are kept as-is
+
+    The certificate payload is not copied while the certificate table is
+    being indexed; it is read from the file data on demand, when the
+    ``data`` property is accessed.
+    """
+
+    __slots__ = ("_pe_data", "length", "offset", "revision", "type")
+
+    def __init__(self, offset, length, revision, type_, pe_data):
+        self.offset = offset
+        self.length = length
+        self.revision = revision
+        self.type = type_
+        self._pe_data = pe_data
+
+    @property
+    def data(self):
+        """The raw certificate bytes (the bCertificate field), without the
+        8-byte WIN_CERTIFICATE header and without any alignment padding.
+        """
+        payload_start = self.offset + WIN_CERTIFICATE_HEADER_SIZE
+        return self._pe_data[payload_start : payload_start + self.length - WIN_CERTIFICATE_HEADER_SIZE]
+
+    def __repr__(self):
+        return (
+            f"<CertificateEntry offset={self.offset:#x} length={self.length:#x} "
+            f"revision={self.revision:#x} type={self.type:#x}>"
+        )
+
+
+class CertificateTable(Sequence):
+    """Bounded index over the certificate table of a PE file (the Security
+    data directory).
+
+    Behaves as a read-only sequence of CertificateEntry. Building the index
+    only parses the 8-byte WIN_CERTIFICATE headers into a compact array, so
+    even a table spanning hundreds of megabytes is indexed with a few bytes
+    of memory per entry; the entries and their certificate payloads are
+    materialized on access.
+    """
+
+    __slots__ = ("_index", "_pe_data")
+
+    def __init__(self, index, pe_data):
+        # Flat array of (offset, length) pairs.
+        self._index = index
+        self._pe_data = pe_data
+
+    def __len__(self):
+        return len(self._index) // 2
+
+    def __getitem__(self, key):
+        if isinstance(key, slice):
+            return [self[i] for i in range(*key.indices(len(self)))]
+        count = len(self)
+        if key < 0:
+            key += count
+        if not 0 <= key < count:
+            raise IndexError(key)
+        base = key * 2
+        index = self._index
+        offset = index[base]
+        revision, cert_type = struct.unpack_from("<HH", self._pe_data, offset + 4)
+        return CertificateEntry(
+            offset, index[base + 1], revision, cert_type, self._pe_data
+        )
+
+    def __iter__(self):
+        for i in range(len(self)):
+            yield self[i]
+
+    def __repr__(self):
+        return f"<CertificateTable entries={len(self)}>"
+
+
 class PE:
     """A Portable Executable representation.
 
@@ -2551,6 +2665,11 @@ class PE:
     __IMAGE_DATA_DIRECTORY_format__ = (
         "IMAGE_DATA_DIRECTORY",
         ("I,VirtualAddress", "I,Size"),
+    )
+
+    __IMAGE_WIN_CERTIFICATE_format__ = (
+        "IMAGE_WIN_CERTIFICATE",
+        ("I,Length", "H,Revision", "H,CertificateType"),
     )
 
     __IMAGE_SECTION_HEADER_format__ = (
@@ -7862,6 +7981,77 @@ class PE:
                 SUBSYSTEM_TYPE["IMAGE_SUBSYSTEM_NATIVE_WINDOWS"],
             )
         )
+
+    def get_certificates(self):
+        """Parse the Security directory (the certificate table) and return a
+        bounded index of its WIN_CERTIFICATE entries, as a CertificateTable
+        sequence of CertificateEntry.
+
+        The Security directory's VirtualAddress is a file offset (not an RVA)
+        and its Size delimits the certificate table; data appended past the
+        end of the table (the overlay proper) is never parsed as certificates.
+        Iteration is additionally bounded by the end of the file, and each
+        entry is 8-byte aligned within the table.
+
+        Only the 8-byte entry headers are parsed here; each entry, and its
+        certificate payload, is materialized on demand when accessed.
+
+        Raises PEFormatError on the first malformed entry found; the
+        exception message reports the file offset of that entry.
+        """
+
+        data = self.__data__
+        index = array("I")
+
+        if not hasattr(self, "OPTIONAL_HEADER"):
+            return CertificateTable(index, data)
+
+        security_dir = self.OPTIONAL_HEADER.DATA_DIRECTORY[
+            DIRECTORY_ENTRY["IMAGE_DIRECTORY_ENTRY_SECURITY"]
+        ]
+
+        offset = security_dir.VirtualAddress
+        size = security_dir.Size
+        if offset == 0 or size == 0:
+            return CertificateTable(index, data)
+
+        data_len = len(data)
+        if offset >= data_len:
+            msg = (
+                f"Certificate table starts at file offset {offset:#x}, beyond "
+                f"the end of the file ({data_len:#x} bytes)"
+            )
+            raise PEFormatError(msg)
+
+        # The table is bounded both by the directory's declared size and by
+        # the end of the file.
+        bound = min(offset + size, data_len)
+
+        unpack_entry_length = struct.Struct("<I").unpack_from
+        index_extend = index.extend
+        limit = bound - WIN_CERTIFICATE_HEADER_SIZE
+        pos = offset
+        while pos <= limit:
+            length = unpack_entry_length(data, pos)[0]
+            if length < WIN_CERTIFICATE_HEADER_SIZE:
+                msg = (
+                    f"Invalid WIN_CERTIFICATE entry at file offset {pos:#x}: "
+                    f"declared length {length:#x} is smaller than the "
+                    f"{WIN_CERTIFICATE_HEADER_SIZE}-byte entry header"
+                )
+                raise PEFormatError(msg)
+            if pos + length > bound:
+                msg = (
+                    f"Truncated WIN_CERTIFICATE entry at file offset {pos:#x}: "
+                    f"declared length {length:#x} runs past the end of the "
+                    f"certificate table or of the file"
+                )
+                raise PEFormatError(msg)
+            index_extend((pos, length))
+            # Entries are 8-byte aligned; any padding belongs to no entry.
+            pos += (length + (WIN_CERTIFICATE_ALIGNMENT - 1)) & -WIN_CERTIFICATE_ALIGNMENT
+
+        return CertificateTable(index, data)
 
     def get_overlay_data_start_offset(self, include_certificate=True):
         """Get the offset of data appended to the file and not contained within

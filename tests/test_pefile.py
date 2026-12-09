@@ -113,6 +113,34 @@ def test_pe_image_regression_test(pe_filename, REGEN=False):
             assert pe_file_data == control_data.decode("utf-8")
 
 
+# File offset of the Security data directory (entry 4) within the PE32 built
+# by _create_pe: the optional header starts at 0x58, its data directories at
+# +0x60, and IMAGE_DIRECTORY_ENTRY_SECURITY is the 5th entry (+0x20).
+_SECURITY_DIRECTORY_OFFSET = 0xD8
+
+
+def _win_certificate(payload, revision=0x0200, cert_type=0x0002, length=None):
+    """Build one WIN_CERTIFICATE entry, padded to 8-byte alignment."""
+    if length is None:
+        length = 8 + len(payload)
+    entry = struct.pack("<IHH", length, revision, cert_type) + payload
+    return entry + b"\x00" * (-len(entry) % 8)
+
+
+def _create_pe_with_certificates(cert_table, overlay=b""):
+    """Minimal PE32 whose Security directory points at cert_table, appended
+    after the section data and followed by the optional overlay.
+
+    Returns the file data and the offset at which the table was appended.
+    """
+    data = bytearray(_create_pe(0x200, 0x200))
+    cert_offset = len(data)
+    struct.pack_into(
+        "<II", data, _SECURITY_DIRECTORY_OFFSET, cert_offset, len(cert_table)
+    )
+    return bytes(data) + cert_table + overlay, cert_offset
+
+
 class TestPEFile:
     def test_directory_entry_architecture_alias(self):
         """Keep the standalone directory alias regression from this repository."""
@@ -885,6 +913,181 @@ class TestPEFile:
         assert pe.get_overlay_data_start_offset() == len(data)
         assert pe.get_overlay() == overlay[:-100]
         assert pe.trim() == data
+
+    def test_get_certificates_no_security_directory(self):
+        """A PE with an empty Security directory has no certificates."""
+
+        pe = pefile.PE(data=_create_pe(0x200, 0x200))
+        assert len(pe.get_certificates()) == 0
+        assert list(pe.get_certificates()) == []
+
+    def test_get_certificates_multiple(self):
+        """Each entry reports its file offset, length, revision, type and
+        raw certificate bytes; the table ends exactly at the end of file.
+        """
+
+        payload1 = b"first-certificate"
+        payload2 = b"SECOND" * 16
+        table = _win_certificate(
+            payload1, revision=0x0200, cert_type=0x0002
+        ) + _win_certificate(payload2, revision=0x0100, cert_type=0x0001)
+        data, cert_offset = _create_pe_with_certificates(table)
+
+        pe = pefile.PE(data=data)
+        certs = pe.get_certificates()
+
+        assert len(certs) == 2
+
+        assert certs[0].offset == cert_offset
+        assert certs[0].length == 8 + len(payload1)
+        assert certs[0].revision == 0x0200
+        assert certs[0].type == 0x0002
+        assert certs[0].data == payload1
+
+        # The second entry starts at the next 8-byte boundary.
+        assert certs[1].offset == cert_offset + 32
+        assert certs[1].offset % 8 == 0
+        assert certs[1].length == 8 + len(payload2)
+        assert certs[1].revision == 0x0100
+        assert certs[1].type == 0x0001
+        assert certs[1].data == payload2
+
+        # The table ends exactly at the end of the file.
+        assert certs[1].offset + certs[1].length == len(data)
+
+    def test_get_certificates_unaligned_entry_length(self):
+        """An entry whose length is not a multiple of 8 is followed by the
+        next entry at the next 8-byte aligned offset.
+        """
+
+        payload1 = b"abc"  # length 0xB, padded to 0x10
+        payload2 = b"second-payload"
+        table = _win_certificate(payload1) + _win_certificate(payload2)
+        data, cert_offset = _create_pe_with_certificates(table)
+
+        pe = pefile.PE(data=data)
+        certs = pe.get_certificates()
+
+        assert len(certs) == 2
+        assert certs[0].length == 0xB
+        assert certs[0].data == payload1
+        assert certs[1].offset == cert_offset + 0x10
+        assert certs[1].data == payload2
+
+    def test_get_certificates_unknown_type(self):
+        """Entries with a certificate type unknown to pefile still parse."""
+
+        table = _win_certificate(b"mystery", cert_type=0xBEEF)
+        data, _ = _create_pe_with_certificates(table)
+
+        pe = pefile.PE(data=data)
+        certs = pe.get_certificates()
+
+        assert len(certs) == 1
+        assert certs[0].type == 0xBEEF
+        assert certs[0].data == b"mystery"
+
+    def test_get_certificates_truncated_length(self):
+        """An entry whose declared length runs past the table or the file
+        raises an error reporting the offset of that first bad entry.
+        """
+
+        # Declared length far larger than the remaining table and file.
+        table = struct.pack("<IHH", 0x1000, 0x0200, 0x0002) + b"AB"
+        data, cert_offset = _create_pe_with_certificates(table)
+
+        pe = pefile.PE(data=data)
+        with pytest.raises(pefile.PEFormatError) as exc_info:
+            pe.get_certificates()
+        assert hex(cert_offset) in str(exc_info.value)
+
+        # A valid first entry, then a truncated second one: the reported
+        # offset is that of the second entry, the first error encountered.
+        good = _win_certificate(b"good-entry")
+        bad_offset = cert_offset + len(good)
+        table = good + struct.pack("<IHH", 0x800, 0x0200, 0x0002)
+        data, cert_offset = _create_pe_with_certificates(table)
+
+        pe = pefile.PE(data=data)
+        with pytest.raises(pefile.PEFormatError) as exc_info:
+            pe.get_certificates()
+        assert hex(bad_offset) in str(exc_info.value)
+
+    def test_get_certificates_length_smaller_than_header(self):
+        """A declared length smaller than the entry header is invalid."""
+
+        table = struct.pack("<IHH", 4, 0x0200, 0x0002) + b"\x00" * 8
+        data, cert_offset = _create_pe_with_certificates(table)
+
+        pe = pefile.PE(data=data)
+        with pytest.raises(pefile.PEFormatError) as exc_info:
+            pe.get_certificates()
+        assert hex(cert_offset) in str(exc_info.value)
+
+    def test_get_certificates_table_beyond_end_of_file(self):
+        """A certificate table starting past the end of the file is an error."""
+
+        data, _ = _create_pe_with_certificates(b"")
+        data = bytearray(data)
+        struct.pack_into("<II", data, _SECURITY_DIRECTORY_OFFSET, len(data) + 0x100, 0x40)
+
+        pe = pefile.PE(data=bytes(data))
+        with pytest.raises(pefile.PEFormatError):
+            pe.get_certificates()
+
+    def test_get_certificates_partial_trailing_header(self):
+        """A file clipped inside a trailing entry header ends iteration at
+        the last complete entry instead of reading past the file boundary.
+        """
+
+        table = _win_certificate(b"complete") + struct.pack("<IH", 0x40, 0x0200)
+        data, _ = _create_pe_with_certificates(table)
+
+        pe = pefile.PE(data=data)
+        certs = pe.get_certificates()
+
+        assert len(certs) == 1
+        assert certs[0].data == b"complete"
+
+    def test_get_certificates_overlay_not_parsed(self):
+        """Overlay data appended after the certificate table is never parsed
+        as certificates, and the overlay API is unchanged.
+        """
+
+        payload = b"the-one-certificate"
+        table = _win_certificate(payload)
+        # Overlay crafted to look like another WIN_CERTIFICATE entry.
+        overlay = _win_certificate(b"not-a-certificate") + b"trailing-data"
+        data, cert_offset = _create_pe_with_certificates(table, overlay)
+
+        pe = pefile.PE(data=data)
+        certs = pe.get_certificates()
+
+        assert len(certs) == 1
+        assert certs[0].offset == cert_offset
+        assert certs[0].data == payload
+
+        # The certificate table is bounded by the Security directory's size,
+        # which is also where the overlay starts.
+        overlay_offset = pe.get_overlay_data_start_offset(include_certificate=False)
+        assert overlay_offset == cert_offset + len(table)
+        assert pe.get_overlay(include_certificate=False) == overlay
+        assert pe.trim(include_certificate=False) == data[:overlay_offset]
+
+    def test_get_certificates_payload_read_on_demand(self):
+        """Indexing the table does not copy the certificate payloads."""
+
+        payload = b"P" * 0x1000
+        table = _win_certificate(payload)
+        data, _ = _create_pe_with_certificates(table)
+
+        pe = pefile.PE(data=data)
+        certs = pe.get_certificates()
+        assert len(certs) == 1
+
+        # The payload is sliced out of the file data only on access.
+        assert certs[0].data == payload
+        assert certs[0].data is not payload
 
     def test_unable_to_read_file(self):
         """Attempting to open a file without read permission for the user
