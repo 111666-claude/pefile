@@ -31,7 +31,7 @@ import struct
 import sys
 import time
 import uuid
-from collections import Counter, defaultdict
+from collections import Counter, OrderedDict, defaultdict
 from functools import lru_cache, wraps
 from hashlib import md5, sha1, sha256, sha512
 from pathlib import Path
@@ -50,6 +50,17 @@ MAX_STRING_LENGTH = 0x100000  # 2^20
 
 # Maximum number of imports to parse
 MAX_IMPORT_SYMBOLS = 0x2000
+
+# Maximum number of delay import descriptors to walk when the directory size
+# cannot be used to bound the walk. A missing or oversized size field must not
+# let an unterminated descriptor table drive an unbounded scan of the image.
+MAX_DELAY_IMPORT_DESCRIPTORS = 100_000
+
+# Number of distinct delay-import thunk tables kept in the per-directory cursor
+# cache. Malicious directories repeat the same INT/IAT across descriptors; the
+# cache keeps their parsing work bounded without growing with the descriptor
+# count.
+MAX_DELAY_IMPORT_TABLE_CACHE = 64
 
 # Limit maximum length for specific string types separately
 MAX_DLL_LENGTH = 0x200
@@ -1531,6 +1542,19 @@ class ImportDescData(DataContainer):
     """
 
 
+class DelayImportDescData(DataContainer):
+    """Holds a single delay import descriptor as yielded by the bounded cursor.
+
+    struct:     IMAGE_DELAY_IMPORT_DESCRIPTOR structure
+    offset:     file offset of the descriptor within the image
+    rva:        RVA of the descriptor
+    dll:        name of the imported DLL (b"*invalid*" when malformed)
+    imports:    list of imported symbols (ImportData instances)
+    error:      PEFormatError raised while parsing this descriptor, if any;
+                a later bad descriptor never removes a previously yielded one
+    """
+
+
 class ImportData(DataContainer):
     """Holds imported symbol's information.
 
@@ -3006,10 +3030,15 @@ class PE:
     def close(self):
         self._close_data()
 
-    def __unpack_data__(self, format, data, file_offset):
+    def __unpack_data__(self, format, data, file_offset, register=True):
         """Apply structure format to raw data.
 
         Returns an unpacked structure object if successful, None otherwise.
+
+        Structures are registered in ``self.__structures__`` so that later
+        modifications can be written back to the image. The bounded delay
+        import cursor passes ``register=False``: it may walk hundreds of
+        thousands of descriptors and must not retain every one of them.
         """
 
         structure = Structure(format, file_offset=file_offset)
@@ -3023,7 +3052,8 @@ class PE:
             )
             return None
 
-        self.__structures__.append(structure)
+        if register:
+            self.__structures__.append(structure)
 
         return structure
 
@@ -5694,34 +5724,142 @@ class PE:
             va -= begin_of_image
         return va
 
-    def parse_delay_import_directory(self, rva, size):
-        """Walk and parse the delay import directory."""
-        import_descs = []
-        error_count = 0
-        while True:
+    def iter_delay_import_descriptors(self, rva, size=0):
+        """Bounded cursor over the delay import directory.
+
+        Yields one :class:`DelayImportDescData` per IMAGE_DELAY_IMPORT_DESCRIPTOR,
+        incrementally, so that callers processing a malicious directory with tens
+        of thousands of descriptors do not have to accumulate them all in a list
+        or rely on a global imported-symbol threshold.
+
+        Each descriptor is reported with its original file offset, RVA, DLL name,
+        parsed symbols and an independent ``error`` attribute. A descriptor that
+        fails to parse is still yielded (with its error set); it never removes a
+        descriptor previously yielded to the caller. Iteration stops on the
+        all-zero terminator, when the directory runs past the end of the image,
+        or once the bound on the number of descriptors is reached. The caller can
+        stop iteration at any time.
+        """
+        descriptor_size = Structure(
+            self.__IMAGE_DELAY_IMPORT_DESCRIPTOR_format__
+        ).sizeof()
+
+        # Prefer the directory size to bound the walk. The data directory size
+        # covers the descriptors plus the terminating null entry. A bogus size of
+        # zero falls back to a fixed bound so a missing terminator cannot drive
+        # an unbounded scan of the image.
+        if size and size >= descriptor_size:
+            max_descriptors = size // descriptor_size
+        else:
+            max_descriptors = MAX_DELAY_IMPORT_DESCRIPTORS
+
+        # Bounded LRU cache of parsed thunk tables. A crafted directory often
+        # points hundreds of thousands of descriptors at the same INT/IAT;
+        # reparsing it each time is what makes such files slow. The cache is
+        # local to this walk and capped, so it cannot grow with the number of
+        # descriptors. max_len is deliberately not part of the key: it only
+        # truncates tables that run into the following descriptor, whereas the
+        # cursor's own descriptor bound is what keeps the walk finite.
+        table_cache = OrderedDict()
+        parse_error = object()
+        missing = object()
+
+        def parse_cached(p_int, p_iat, contains_addr, max_len, dll_key):
+            # The DLL name participates in the key because the ordinal lookup
+            # below mutates the returned symbols (filling in names for that DLL).
+            # Keeping it in the key ensures a shared symbol list is only ever
+            # enriched with ordinal names for the DLL it belongs to.
+            key = (p_int, p_iat, contains_addr, dll_key)
+            cached = table_cache.get(key, missing)
+            if cached is not missing:
+                table_cache.move_to_end(key)
+                if cached is parse_error:
+                    raise PEFormatError("Invalid entries, aborting parsing.")
+                return cached
+            try:
+                symbols = self.parse_imports(
+                    p_int,
+                    p_iat,
+                    None,
+                    max_length=max_len,
+                    contains_addresses=contains_addr,
+                    enforce_symbol_limit=False,
+                    register_structures=False,
+                    collect_warnings=False,
+                )
+            except PEFormatError:
+                table_cache[key] = parse_error
+                if len(table_cache) > MAX_DELAY_IMPORT_TABLE_CACHE:
+                    table_cache.popitem(last=False)
+                raise
+            table_cache[key] = symbols
+            if len(table_cache) > MAX_DELAY_IMPORT_TABLE_CACHE:
+                table_cache.popitem(last=False)
+            return symbols
+
+        directory_rva = rva
+        # Reuse a single descriptor structure across the walk instead of
+        # allocating a Structure (and running set_format) per descriptor.
+        descriptor = Structure(
+            self.__IMAGE_DELAY_IMPORT_DESCRIPTOR_format__
+        )
+        # Cache the raw DLL name per szName RVA: bulk directories point every
+        # descriptor at the same name, and reading/validating the string each
+        # time dominates the per-descriptor cost. Bounded like the thunk cache.
+        dll_name_cache = OrderedDict()
+        for index in range(max_descriptors):
+            descriptor_rva = rva
             try:
                 # If the RVA is invalid all would blow up. Some PEs seem to be
                 # specially nasty and have an invalid RVA.
-                data = self.get_data(
-                    rva,
-                    Structure(self.__IMAGE_DELAY_IMPORT_DESCRIPTOR_format__).sizeof(),
-                )
-            except PEFormatError:
-                self.__warnings.append(
-                    f"Error parsing the Delay import directory at RVA: {rva:#x}"
+                data = self.get_data(rva, descriptor_size)
+                file_offset = self.get_offset_from_rva(rva)
+            except PEFormatError as excp:
+                yield DelayImportDescData(
+                    struct=None,
+                    offset=None,
+                    rva=descriptor_rva,
+                    dll=None,
+                    imports=[],
+                    error=excp,
                 )
                 break
 
-            file_offset = self.get_offset_from_rva(rva)
-            import_desc = self.__unpack_data__(
-                self.__IMAGE_DELAY_IMPORT_DESCRIPTOR_format__,
-                data,
-                file_offset=file_offset,
-            )
-
-            # If the structure is all zeros, we reached the end of the list
-            if not import_desc or import_desc.all_zeroes():
+            if len(data) < descriptor_size:
+                yield DelayImportDescData(
+                    struct=None,
+                    offset=None,
+                    rva=descriptor_rva,
+                    dll=None,
+                    imports=[],
+                    error=PEFormatError(
+                        "Data length less than expected header length."
+                    ),
+                )
                 break
+
+            # If the structure is all zeros, we reached the end of the list.
+            # A native byte comparison is far cheaper than count_zeroes.
+            if not data[:descriptor_size].strip(b"\0"):
+                break
+            descriptor.set_file_offset(file_offset)
+            # Unpack the eight fixed dwords directly and assign them. This
+            # skips the generic key-walking machinery of Structure.__unpack__
+            # while keeping an equivalent Structure object for callers.
+            fields = struct.unpack("<8I", data[:descriptor_size])
+            (
+                descriptor.grAttrs,
+                descriptor.szName,
+                descriptor.phmod,
+                descriptor.pIAT,
+                descriptor.pINT,
+                descriptor.pBoundIAT,
+                descriptor.pUnloadIAT,
+                descriptor.dwTimeStamp,
+            ) = fields
+            import_desc = descriptor
+
+            rva += descriptor_size
             contains_addresses = False
 
             # Handle old import descriptor that has Virtual Addresses instead of RVAs
@@ -5744,8 +5882,6 @@ class PE:
                 import_desc.szName = self.normalize_import_va(import_desc.szName)
                 contains_addresses = True
 
-            rva += import_desc.sizeof()
-
             # If the array of thunks is somewhere earlier than the import
             # descriptor we can set a maximum length for the array. Otherwise
             # just set a maximum length of the size of the file
@@ -5753,52 +5889,113 @@ class PE:
             if rva > import_desc.pINT or rva > import_desc.pIAT:
                 max_len = max(rva - import_desc.pINT, rva - import_desc.pIAT)
 
-            import_data = []
+            # Delay imports are bounded per descriptor instead of sharing the
+            # global imported-symbol counter, so one oversized delay directory
+            # cannot trip the threshold meant for the regular import table.
+            # Structures are not registered globally either, so walking a huge
+            # directory does not retain every thunk in self.__structures__, and
+            # per-thunk warnings are suppressed in favor of the descriptor's
+            # own error to keep self.__warnings bounded as well.
+            error = None
+
+            # Resolve the DLL name first: it participates in the thunk cache key
+            # because the ordinal lookup below enriches the cached symbols.
+            dll = None
+            name_key = import_desc.szName
+            if name_key in dll_name_cache:
+                dll_name_cache.move_to_end(name_key)
+                dll = dll_name_cache[name_key]
+            else:
+                try:
+                    dll = self.get_string_at_rva(name_key, MAX_DLL_LENGTH)
+                    if not is_valid_dos_filename(dll):
+                        dll = b"*invalid*"
+                except PEFormatError as excp:
+                    # The bad DLL name is reflected by dll remaining unavailable.
+                    error = excp
+                dll_name_cache[name_key] = dll
+                if len(dll_name_cache) > MAX_DELAY_IMPORT_TABLE_CACHE:
+                    dll_name_cache.popitem(last=False)
+
             try:
-                import_data = self.parse_imports(
+                import_data = parse_cached(
                     import_desc.pINT,
                     import_desc.pIAT,
-                    None,
-                    max_len,
                     contains_addresses,
+                    max_len,
+                    dll,
                 )
             except PEFormatError as excp:
-                self.__warnings.append(
-                    "Error parsing the Delay import directory. "
-                    f"Invalid import data at RVA: {rva:#x} ({excp.value})"
-                )
-
-            if error_count > 5:
-                self.__warnings.append(
-                    "Too many errors parsing the Delay import directory. "
-                    f"Invalid import data at RVA: {rva:#x}"
-                )
-                break
-
-            if not import_data:
-                error_count += 1
-                continue
-
-            if self.__total_import_symbols > MAX_IMPORT_SYMBOLS:
-                self.__warnings.append(
-                    f"Error, too many imported symbols {self.__total_import_symbols} (>{MAX_IMPORT_SYMBOLS})"
-                )
-                break
-
-            dll = self.get_string_at_rva(import_desc.szName, MAX_DLL_LENGTH)
-            if not is_valid_dos_filename(dll):
-                dll = b"*invalid*"
+                error = error or excp
+                import_data = []
 
             if dll:
                 for symbol in import_data:
                     if symbol.name is None:
-                        funcname = ordlookup.ordinal_lookup(dll.lower(), symbol.ordinal)
+                        funcname = ordlookup.ordinal_lookup(
+                            dll.lower(), symbol.ordinal
+                        )
                         if funcname:
                             symbol.name = funcname
                             symbol.name_from_ordinal = True
-                import_descs.append(
-                    ImportDescData(struct=import_desc, imports=import_data, dll=dll)
+
+            yield DelayImportDescData(
+                struct=import_desc,
+                offset=file_offset,
+                rva=descriptor_rva,
+                dll=dll,
+                imports=import_data,
+                error=error,
+            )
+
+        else:
+            # The directory declared more descriptors than can be walked without
+            # a terminator. Record it once rather than scanning indefinitely.
+            self.__warnings.append(
+                "Too many entries in the Delay import directory. "
+                f"Stopped after {max_descriptors} descriptors at RVA: {rva:#x} "
+                f"(directory RVA: {directory_rva:#x})"
+            )
+
+    def parse_delay_import_directory(self, rva, size):
+        """Walk and parse the delay import directory.
+
+        Built on the bounded :meth:`iter_delay_import_descriptors` cursor and
+        returning the same :class:`ImportDescData` list as before for backwards
+        compatibility. Descriptors carrying an error, without a usable DLL name
+        or without imported symbols are skipped, mirroring the historical
+        behavior, while the per-descriptor errors remain available through the
+        cursor itself.
+        """
+        import_descs = []
+        error_count = 0
+        for descriptor in self.iter_delay_import_descriptors(rva, size):
+            if descriptor.error is not None:
+                self.__warnings.append(
+                    "Error parsing the Delay import directory. "
+                    f"Invalid import data at RVA: {descriptor.rva:#x} "
+                    f"({descriptor.error.value})"
                 )
+                error_count += 1
+                if error_count > 5:
+                    self.__warnings.append(
+                        "Too many errors parsing the Delay import directory. "
+                        f"Invalid import data at RVA: {descriptor.rva:#x}"
+                    )
+                    break
+                continue
+
+            if not descriptor.imports or not descriptor.dll:
+                error_count += 1
+                continue
+
+            import_descs.append(
+                ImportDescData(
+                    struct=descriptor.struct,
+                    imports=descriptor.imports,
+                    dll=descriptor.dll,
+                )
+            )
 
         return import_descs
 
@@ -6010,33 +6207,62 @@ class PE:
         forwarder_chain,
         max_length=None,
         contains_addresses=False,
+        enforce_symbol_limit=True,
+        register_structures=True,
+        collect_warnings=True,
     ):
         """Parse the imported symbols.
 
         It will fill a list, which will be available as the dictionary
         attribute "imports". Its keys will be the DLL names and the values
         of all the symbols imported from that object.
+
+        When ``enforce_symbol_limit`` is False the shared MAX_IMPORT_SYMBOLS
+        threshold is not applied. This is used by the delay import cursor,
+        whose walk is bounded per descriptor instead of accumulating symbols
+        globally.
+
+        When ``register_structures`` is False the parsed thunk structures are
+        not retained in ``self.__structures__``, keeping the memory footprint of
+        a large delay import directory bounded by what the caller holds.
+
+        When ``collect_warnings`` is False parsing problems are reported only
+        through the raised PEFormatError or the returned data, rather than
+        appending an entry per broken thunk to ``self.__warnings``.
         """
 
         imported_symbols = []
 
         # Import Lookup Table. Contains ordinals or pointers to strings.
         ilt = self.get_import_table(
-            original_first_thunk, max_length, contains_addresses
+            original_first_thunk,
+            max_length,
+            contains_addresses,
+            enforce_symbol_limit=enforce_symbol_limit,
+            register_structures=register_structures,
+            collect_warnings=collect_warnings,
         )
         # Import Address Table. May have identical content to ILT if
         # PE file is not bound. It will contain the address of the
         # imported symbols once the binary is loaded or if it is already
         # bound.
-        iat = self.get_import_table(first_thunk, max_length, contains_addresses)
+        iat = self.get_import_table(
+            first_thunk,
+            max_length,
+            contains_addresses,
+            enforce_symbol_limit=enforce_symbol_limit,
+            register_structures=register_structures,
+            collect_warnings=collect_warnings,
+        )
 
         if not iat and not ilt:
-            self.__warnings.append(
-                "Damaged Import Table information. "
-                "ILT and/or IAT appear to be broken. "
-                f"OriginalFirstThunk: {original_first_thunk:#x} "
-                f"FirstThunk: {first_thunk:#x}"
-            )
+            if collect_warnings:
+                self.__warnings.append(
+                    "Damaged Import Table information. "
+                    "ILT and/or IAT appear to be broken. "
+                    f"OriginalFirstThunk: {original_first_thunk:#x} "
+                    f"FirstThunk: {first_thunk:#x}"
+                )
             return []
 
         if ilt:
@@ -6157,7 +6383,15 @@ class PE:
 
         return imported_symbols
 
-    def get_import_table(self, rva, max_length=None, contains_addresses=False):
+    def get_import_table(
+        self,
+        rva,
+        max_length=None,
+        contains_addresses=False,
+        enforce_symbol_limit=True,
+        register_structures=True,
+        collect_warnings=True,
+    ):
         # We need the ordinal flag for a simple heuristic
         # we're implementing within the loop
         if self.PE_TYPE == OPTIONAL_HEADER_MAGIC_PE:
@@ -6173,6 +6407,12 @@ class PE:
             ordinal_flag = IMAGE_ORDINAL_FLAG
             format = self.__IMAGE_THUNK_DATA_format__
 
+        def warn(message):
+            # The bounded delay import cursor reports failures per descriptor
+            # instead of accumulating a warning for every broken thunk.
+            if collect_warnings:
+                self.__warnings.append(message)
+
         expected_size = Structure(format).sizeof()
         MAX_ADDRESS_SPREAD = 128 * 2**20  # 128 MB
         ADDR_4GB = 2**32
@@ -6183,13 +6423,15 @@ class PE:
         table = []
         while rva:
             if max_length is not None and rva >= start_rva + max_length:
-                self.__warnings.append(
-                    "Error parsing the import table. Entries go beyond bounds."
-                )
+                warn("Error parsing the import table. Entries go beyond bounds.")
                 break
-            # Enforce an upper bounds on import symbols.
-            if self.__total_import_symbols > MAX_IMPORT_SYMBOLS:
-                self.__warnings.append(
+            # Enforce an upper bounds on import symbols. The delay import
+            # cursor bounds its own walk and opts out of the global threshold.
+            if (
+                enforce_symbol_limit
+                and self.__total_import_symbols > MAX_IMPORT_SYMBOLS
+            ):
+                warn(
                     f"Excessive number of imports {self.__total_import_symbols} (>{MAX_IMPORT_SYMBOLS})"
                 )
                 break
@@ -6216,13 +6458,16 @@ class PE:
                 failed = True
 
             if failed or len(data) != expected_size:
-                self.__warnings.append(
+                warn(
                     f"Error parsing the import table. Invalid data at RVA: {rva:#x}"
                 )
                 return None
 
             thunk_data = self.__unpack_data__(
-                format, data, file_offset=self.get_offset_from_rva(rva)
+                format,
+                data,
+                file_offset=self.get_offset_from_rva(rva),
+                register=register_structures,
             )
 
             # If the thunk data contains VAs instead of RVAs, we need to normalize them
@@ -6246,7 +6491,7 @@ class PE:
                 thunk_data
                 and start_rva <= thunk_data.AddressOfData <= rva
             ):
-                self.__warnings.append(
+                warn(
                     "Error parsing the import table. "
                     "AddressOfData overlaps with THUNK_DATA for "
                     f"THUNK at RVA {rva:#x}"
